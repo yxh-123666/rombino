@@ -1,0 +1,188 @@
+diff --git a/src/ModelingAlgorithms/TKMesh/BRepMesh/delabella.cpp b/src/ModelingAlgorithms/TKMesh/BRepMesh/delabella.cpp
+index 8e4adba5..03f10b63 100644
+--- a/src/ModelingAlgorithms/TKMesh/BRepMesh/delabella.cpp
++++ b/src/ModelingAlgorithms/TKMesh/BRepMesh/delabella.cpp
+@@ -39,7 +39,11 @@ SOFTWARE.
+   #include <malloc.h>
+ #endif
+ 
++// Changed for Model Viewer on 2026-12-20: rounding can make the hull inconsistent. The asserts below say that this never
++// happens, and a release build then reads in front of face_alloc, follows pointers that were never set, or never ends.
++// Every such place now gives up and returns 0 (no triangles) through Lost().
+ #include <algorithm>
++#include <cmath>
+ #include "delabella.pxx" // we just need LOG() macro
+ 
+ // assuming BITS is max(X_BITS,Y_BITS)
+@@ -224,9 +228,30 @@ struct CDelaBella : IDelaBella
+ 
+   virtual ~CDelaBella() = default;
+ 
++  int Lost()
++  {
++    first_dela_face = nullptr;
++    first_hull_face = nullptr;
++    first_hull_vert = nullptr;
++    if (errlog_proc)
++    {
++      errlog_proc(errlog_file, "[WRN] rounding made the hull inconsistent, no triangles.\n");
++    }
++    return 0;
++  }
++
+   int Triangulate()
+   {
+     int points = inp_verts;
++    for (int k = 0; k < points; k++)
++    {
++      if (!std::isfinite(vert_alloc[k].x) || !std::isfinite(vert_alloc[k].y))
++      {
++        return Lost();
++      }
++      vert_alloc[k].next = nullptr;
++      vert_alloc[k].sew  = nullptr;
++    }
+     std::sort(vert_alloc, vert_alloc + points);
+ 
+     // remove dups
+@@ -400,8 +425,7 @@ struct CDelaBella : IDelaBella
+       }
+       else
+       {
+-        // wtf? dilithium crystals are fucked.
+-        assert(0);
++        return Lost();
+       }
+ 
+       last = v;
+@@ -660,20 +684,25 @@ struct CDelaBella : IDelaBella
+ 
+       // 1. FIND FIRST VISIBLE FACE
+       //    simply iterate around last vertex using last added triangle adjecency info
+-      while (_f->dot(*_q) <= 0)
++      int around = 0;
++      while (!(_f->dot(*_q) > 0))
+       {
+         _f = _f->Next(_p);
+-        if (_f == hull)
++        if (!_f || _f == hull || ++around > hull_faces)
+         {
+           // if no visible face can be located at last vertex,
+           // let's run through all faces (approximately last to first),
+           // yes this is emergency fallback and should not ever happen.
+           _f = face_alloc + 2 * i - 4 - 1;
+-          while (_f->dot(*_q) <= 0)
++          while (!(_f->dot(*_q) > 0))
+           {
+-            assert(_f != face_alloc); // no face is visible? you must be kidding!
++            if (_f == face_alloc) // no face is visible
++            {
++              return Lost();
++            }
+             _f--;
+           }
++          break;
+         }
+       }
+ 
+@@ -683,6 +712,7 @@ struct CDelaBella : IDelaBella
+       // push first visible face onto stack (of visible faces)
+       Face* stack = _f;
+       _f->next    = _f; // old trick to use list pointers as 'on-stack' markers
++      int removed = 0, added = 0;
+       while (stack)
+       {
+         // pop, take care of last item ptr (it's not null!)
+@@ -700,6 +730,7 @@ struct CDelaBella : IDelaBella
+ 
+         // delete visible face
+         _f->Free(&cache);
++        removed++;
+ 
+         // check all 3 neighbors
+         for (int e = 0; e < 3; e++)
+@@ -718,7 +749,12 @@ struct CDelaBella : IDelaBella
+               Vert* a = fv[ab[e][0]];
+               Vert* b = fv[ab[e][1]];
+ 
++              if (!cache)
++              {
++                return Lost();
++              }
+               Face* s = Face::Alloc(&cache);
++              added++;
+               s->v[0] = a;
+               s->v[1] = b;
+               s->v[2] = _q;
+@@ -741,7 +777,7 @@ struct CDelaBella : IDelaBella
+               }
+               else
+               {
+-                assert(0);
++                return Lost();
+               }
+ 
+               // build silhouette needed for sewing sides in the second pass
+@@ -767,7 +803,7 @@ struct CDelaBella : IDelaBella
+               }
+               else
+               {
+-                assert(0);
++                return Lost();
+               }
+ 
+               // push neighbor face, it's visible and requires processing
+@@ -780,6 +816,10 @@ struct CDelaBella : IDelaBella
+ 
+       // 3. SEW SIDES OF CONE BUILT ON SLIHOUTTE SEGMENTS
+ 
++      if (added != removed + 2) // the silhouette is not one closed loop; the last added face would be another one
++      {
++        return Lost();
++      }
+       hull = face_alloc + 2 * i - 4 + 1; // last added face
+ 
+       // last face must contain part of the silhouette
+@@ -790,11 +830,19 @@ struct CDelaBella : IDelaBella
+       do
+       {
+         // sew pr<->nx
+-        Vert* nx      = (Vert*)pr->next;
++        Vert* nx = (Vert*)pr->next;
++        if (!nx || !nx->sew || !pr->sew || added-- <= 0)
++        {
++          return Lost();
++        }
+         pr->sew->f[0] = nx->sew;
+         nx->sew->f[1] = pr->sew;
+         pr            = nx;
+       } while (pr != entry);
++      if (added != 0)
++      {
++        return Lost();
++      }
+     }
+ 
+     assert(2 * i - 4 == hull_faces);
+@@ -813,6 +861,10 @@ struct CDelaBella : IDelaBella
+     for (int j = 0; j < hull_faces; j++)
+     {
+       Face* _f = face_alloc + j;
++      if (!_f->f[0] || !_f->f[1] || !_f->f[2])
++      {
++        return Lost();
++      }
+       if (_f->n.z < 0)
+       {
+         *prev_dela = _f;
+@@ -844,6 +896,10 @@ struct CDelaBella : IDelaBella
+     *prev_dela = nullptr;
+     *prev_hull = nullptr;
+ 
++    if (!first_hull_face || !first_dela_face)
++    {
++      return Lost();
++    }
+     first_hull_vert = (Vert*)first_hull_face->v[0];
+ 
+     // todo link slihouette verts into contour
